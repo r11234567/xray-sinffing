@@ -113,14 +113,16 @@ test('installer grants confdir fragments and symlink targets group read access',
   const confdir = path.join(f.dir, 'conf.d');
   fs.mkdirSync(confdir, { mode: 0o700 });
   const fragment = path.join(confdir, '01-base.json');
+  const jsoncFragment = path.join(confdir, '02-inbounds.jsonc');
+  const yamlFragment = path.join(confdir, '03-routing.yaml');
   const target = path.join(f.dir, 'external.json');
   const untouched = path.join(confdir, 'secret.key');
-  for (const file of [fragment, target, untouched]) fs.writeFileSync(file, '{}', { mode: 0o600 });
-  fs.symlinkSync(target, path.join(confdir, '02-linked.json'));
+  for (const file of [fragment, jsoncFragment, yamlFragment, target, untouched]) fs.writeFileSync(file, '{}', { mode: 0o600 });
+  fs.symlinkSync(target, path.join(confdir, '04-linked.json'));
   const result = grantAccess(f, confdir);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(fs.statSync(confdir).mode & 0o777, 0o750);
-  for (const file of [fragment, target]) assert.equal(fs.statSync(file).mode & 0o777, 0o640);
+  for (const file of [fragment, jsoncFragment, yamlFragment, target]) assert.equal(fs.statSync(file).mode & 0o777, 0o640);
   assert.equal(fs.statSync(untouched).mode & 0o777, 0o600);
 });
 

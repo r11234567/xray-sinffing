@@ -14,7 +14,11 @@ English documentation is included below the Chinese documentation.
 - Xray Stats API 本身没有“用户乘出口”二维统计。程序只使用 inbound 路由到单个 `outboundTag` 的确定映射，或 `track.emailOutbounds` 的显式映射；balancer、域名/IP 动态路由等无法确定的流量显示为“未归属”，不猜测、不按比例分摊。
 - 按 Xray routing 文档，没有规则匹配时流量由 `outbounds` 数组的第一个 outbound 发出。第二个 `freedom/direct` 不会因为第一个出口失败而自动接管；自动故障切换需要单独配置 balancer/observatory 等机制。
 - 每个 Xray client 建议使用唯一完整 email。重复完整 email 会合并 Stats 计数，并在报告中提示。
+- 兼容 Xray-core v26.12.22 服务端配置：支持入站 `settings.users`（同时兼容旧版 `clients` / `accounts`）、WireGuard `peers` 以及单用户 Shadowsocks 的 `email` / `level`。
+- 自动发现出口时排除 `api`、`block`、`blackhole` 和使用无条件阻断 `firewall` 规则的 `freedom`/`direct` 出口；使用 Lua `routing.script` 时视为动态路由，需要通过 `track.emailOutbounds` 指定用户归属出口。
+- `-confdir` 配置权限修复同时覆盖 `.json`、`.jsonc`、`.toml`、`.yaml`、`.yml` 分片文件。
 - systemd 服务默认以非 root 的 `xraystat` 用户运行；安装器需要 root 或 sudo 仅用于安装、读取 Xray 配置和管理服务。
+- 本项目使用 MIT 许可证，详见 [LICENSE](LICENSE)。
 
 实现依据：[Xray RoutingObject](https://xtls.github.io/config/routing.html) 和 [Xray PolicyObject](https://xtls.github.io/config/policy.html)。前者定义未匹配规则时使用第一个 outbound，后者分别定义 user 与 system inbound/outbound Stats 开关。
 
@@ -183,7 +187,7 @@ sudo systemctl restart xray-sinffing.service
 #### `track`
 
 - `outbounds`：显式列出要显示的有效出口，并用 `name` 设置报告名称。示例中的 `proxy-a`、`home-out` 只是公开占位 tag，必须替换成你自己的 Xray outbound tag。
-- `outbounds: []`：改为空数组后自动发现“主出口”：Xray `outbounds` 数组中的首个默认出口、带 `inboundTag` 的专属 `outboundTag`，以及专属 balancer 的 selector 命中出口。全局 IP/domain 规则不会被冒充成所有用户的出口；`api`、`block`、`excludeOutbounds` 和 `blackhole` 出口会排除。
+- `outbounds: []`：改为空数组后自动发现“主出口”：Xray `outbounds` 数组中的首个默认出口、带 `inboundTag` 的专属 `outboundTag`，以及专属 balancer 的 selector 命中出口与 `fallbackTag`。全局 IP/domain 规则不会被冒充成所有用户的出口；`api`、`block`、`excludeOutbounds`、`blackhole` 和无条件阻断 `firewall` 的 `freedom`/`direct` 出口会排除。
 - `userAliases`：这是 JSON 对象映射，不是对象数组。键可以是完整 email 或 `@` 前的用户名，值是报告显示名；例如 `"bob": "Bob"`。使用 `{}` 表示不改名，直接显示 email 的 `@` 前部分。
 - `emailOutbounds`：这是 JSON 对象映射，不是对象数组。键是完整 email（推荐）或用户名，值必须是 Xray outbound tag；例如 `"alice@example.invalid": "proxy-a"`。只在自动路由无法唯一确定出口时填写。
 - `includeUntrackedOutbounds`：显式填写 `outbounds` 时，`true` 会追加自动发现但未列出的有效出口；`false` 只显示显式列表。它不会加入内部或 blackhole 出口。
@@ -257,6 +261,13 @@ Xray does not expose a native user-by-outbound matrix. A user is assigned from a
 Xray does not automatically fail over from the first outbound to the second one. A `freedom/direct` entry becomes a fallback only when the Xray configuration explicitly implements that behavior with a balancer/observatory or another routing mechanism.
 
 The systemd service runs as the unprivileged `xraystat` user. Root or sudo is required only for installation and service/Xray configuration management.
+
+Compatibility notes for Xray-core v26.12.22:
+
+- Inbound user and policy-level discovery supports `settings.users` (and legacy `clients` / `accounts`), WireGuard `peers`, and single-user Shadowsocks `email` / `level`.
+- Automatic outbound discovery excludes `api`, `block`, `blackhole`, and `freedom`/`direct` outbounds with an unconditional blocking `firewall` rule. Configurations using Lua `routing.script` are treated as dynamic routing and require `track.emailOutbounds` for user-to-outbound attribution.
+- `-confdir` permission handling covers `.json`, `.jsonc`, `.toml`, `.yaml`, and `.yml` config fragments.
+- Licensed under the MIT License; see [LICENSE](LICENSE).
 
 Implementation references: [Xray RoutingObject](https://xtls.github.io/config/routing.html) and [Xray PolicyObject](https://xtls.github.io/config/policy.html). They document the first-outbound default and the separate user/system traffic counters.
 
@@ -375,7 +386,7 @@ Edit `/etc/xray-sinffing/config.json` using this complete public example and rep
 `track` fields:
 
 - `outbounds`: explicitly lists effective outbound tags and display names. `proxy-a` and `home-out` above are public placeholders and must be replaced.
-- Set `outbounds` to `[]` for automatic discovery of the first/default outbound, inbound-scoped rules, and inbound-scoped balancer selectors. Global IP/domain rules are not used as primary user attribution. `api`, `block`, excluded tags, and blackhole outbounds are omitted.
+- Set `outbounds` to `[]` for automatic discovery of the first/default outbound, inbound-scoped rules, and inbound-scoped balancer selectors and `fallbackTag`. Global IP/domain rules are not used as primary user attribution. `api`, `block`, excluded tags, `blackhole`, and `freedom`/`direct` outbounds with an unconditional blocking `firewall` rule are omitted.
 - `userAliases`: a JSON object mapping a full email or local username to a display name, not an array. `{}` keeps the local username unchanged.
 - `emailOutbounds`: a JSON object mapping a full email (preferred) or local username to one outbound tag. `{}` means no manual overrides.
 - `includeUntrackedOutbounds`: with an explicit list, `true` appends other smart-discovered effective outbounds; `false` keeps only the list. It does not re-enable excluded internal or blackhole outbounds.

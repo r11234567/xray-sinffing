@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { spawnSync } = require('child_process');
+const { inboundUserEntries, stripJsonComments } = require('./patch-xray-config.js');
 
 const DEFAULT_CONFIG_PATH = '/etc/xray-sinffing/config.json';
 
@@ -100,41 +101,6 @@ function mergeDeep(base, override) {
   for (const [key, value] of Object.entries(override)) {
     if (isPlainObject(value) && isPlainObject(out[key])) out[key] = mergeDeep(out[key], value);
     else out[key] = value;
-  }
-  return out;
-}
-
-function stripJsonComments(input) {
-  let out = '';
-  let inString = false;
-  let escaped = false;
-  for (let i = 0; i < input.length; i += 1) {
-    const c = input[i];
-    const n = input[i + 1];
-    if (inString) {
-      out += c;
-      if (escaped) escaped = false;
-      else if (c === '\\') escaped = true;
-      else if (c === '"') inString = false;
-      continue;
-    }
-    if (c === '"') {
-      inString = true;
-      out += c;
-      continue;
-    }
-    if (c === '/' && n === '/') {
-      while (i < input.length && input[i] !== '\n') i += 1;
-      out += '\n';
-      continue;
-    }
-    if (c === '/' && n === '*') {
-      i += 2;
-      while (i < input.length && !(input[i] === '*' && input[i + 1] === '/')) i += 1;
-      i += 1;
-      continue;
-    }
-    out += c;
   }
   return out;
 }
@@ -438,23 +404,54 @@ function normalizeOutboundEntries(raw) {
   return out;
 }
 
+function isBlockingOutbound(outbound) {
+  const protocol = String(outbound && outbound.protocol || '').toLowerCase();
+  if (protocol === 'blackhole' || protocol === 'block') return true;
+  if (protocol === 'freedom' || protocol === 'direct') {
+    const rules = asArray(outbound.settings && (outbound.settings.firewall || outbound.settings.finalRules));
+    if (rules.length > 0 && rules[0] && typeof rules[0] === 'object') {
+      const first = rules[0];
+      if (String(first.action || '').toLowerCase() === 'block' && !first.network && !first.port && !first.ip) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function internalExcludedTags(xrayCfg) {
+  const tags = new Set(['api']);
+  if (xrayCfg && xrayCfg.api && xrayCfg.api.tag) tags.add(String(xrayCfg.api.tag));
+  if (xrayCfg && xrayCfg.metrics) {
+    if (xrayCfg.metrics.tag) tags.add(String(xrayCfg.metrics.tag));
+    else if (xrayCfg.metrics.listen) tags.add('Metrics');
+  }
+  return tags;
+}
+
 function discoverEffectiveOutbounds(cfg, xrayCfg) {
   const configured = asArray(xrayCfg && xrayCfg.outbounds).filter((out) => out && out.tag);
   const byTag = new Map(configured.map((out) => [String(out.tag), out]));
-  const excluded = new Set(['api', 'block'].concat(asArray(cfg.track && cfg.track.excludeOutbounds)).map(String));
+  const excluded = new Set(Array.from(internalExcludedTags(xrayCfg)).concat(['block'], asArray(cfg.track && cfg.track.excludeOutbounds)).map(String));
   const candidates = [];
   const add = (tag) => {
     const value = tag === undefined || tag === null ? '' : String(tag);
     if (value && !candidates.includes(value)) candidates.push(value);
   };
 
+  const hasRoutingScript = Boolean(xrayCfg && xrayCfg.routing && typeof xrayCfg.routing.script === 'string' && xrayCfg.routing.script.trim());
+  if (hasRoutingScript) {
+    for (const tag of byTag.keys()) add(tag);
+  }
+
   add(firstDefaultOutbound(xrayCfg));
   const referencedBalancers = new Set();
   for (const rule of asArray(xrayCfg && xrayCfg.routing && xrayCfg.routing.rules)) {
     // A global rule can be a DNS/LAN/block exception, not a user primary exit.
     // Only inbound-scoped rules describe a client entry point here.
-    if (ruleInboundTags(rule) && rule.outboundTag) add(rule.outboundTag);
-    if (ruleInboundTags(rule) && rule.balancerTag) referencedBalancers.add(String(rule.balancerTag));
+    const tags = ruleInboundTags(rule);
+    if (tags && tags.length > 0 && rule.outboundTag) add(rule.outboundTag);
+    if (tags && tags.length > 0 && rule.balancerTag) referencedBalancers.add(String(rule.balancerTag));
   }
 
   for (const balancer of asArray(xrayCfg && xrayCfg.routing && xrayCfg.routing.balancers)) {
@@ -463,12 +460,13 @@ function discoverEffectiveOutbounds(cfg, xrayCfg) {
     for (const tag of byTag.keys()) {
       if (selectors.some((selector) => tag.startsWith(selector))) add(tag);
     }
+    if (balancer.fallbackTag) add(balancer.fallbackTag);
   }
 
   return candidates.filter((tag) => {
     const outbound = byTag.get(tag);
     if (!outbound || excluded.has(tag)) return false;
-    return String(outbound.protocol || '').toLowerCase() !== 'blackhole';
+    return !isBlockingOutbound(outbound);
   }).map((tag) => ({ tag, name: tag }));
 }
 
@@ -520,26 +518,18 @@ function readXrayConfig(cfg) {
 }
 
 function inboundClientEmails(inbound) {
-  const emails = [];
-  const clients = inbound && inbound.settings && Array.isArray(inbound.settings.clients) ? inbound.settings.clients : [];
-  for (let i = 0; i < clients.length; i += 1) {
-    if (clients[i] && clients[i].email) emails.push(String(clients[i].email).trim());
-  }
-  return emails;
+  return inboundUserEntries(inbound)
+    .filter((entry) => entry.email)
+    .map((entry) => entry.email);
 }
 
 function inboundClientRecords(inbound) {
-  const records = [];
-  const clients = inbound && inbound.settings && Array.isArray(inbound.settings.clients) ? inbound.settings.clients : [];
-  for (const client of clients) {
-    if (!client || !client.email) continue;
-    const level = Number(client.level === undefined ? 0 : client.level);
-    records.push({
-      email: String(client.email).trim(),
-      level: Number.isInteger(level) && level >= 0 ? level : 0
-    });
-  }
-  return records;
+  return inboundUserEntries(inbound)
+    .filter((entry) => entry.email)
+    .map((entry) => ({
+      email: entry.email,
+      level: entry.level
+    }));
 }
 
 function levelHasUserStats(xrayCfg, level) {
@@ -559,19 +549,24 @@ function effectiveInboundTag(inbound, index) {
 }
 
 function firstDefaultOutbound(xrayCfg) {
-  const outbounds = asArray(xrayCfg.outbounds);
+  const internal = internalExcludedTags(xrayCfg);
+  const outbounds = asArray(xrayCfg && xrayCfg.outbounds);
   for (const out of outbounds) {
-    if (out && out.tag && out.tag !== 'api') return String(out.tag);
+    if (out && out.tag && !internal.has(String(out.tag))) return String(out.tag);
   }
   return null;
 }
 
 function routeForInbound(tag, xrayCfg, warnings) {
+  if (xrayCfg && xrayCfg.routing && typeof xrayCfg.routing.script === 'string' && xrayCfg.routing.script.trim()) {
+    warnings.push('inbound ' + tag + ' 使用 routing.script (Lua) 动态路由，无法从 Stats 精确归因到单个 outbound；请按需配置 track.emailOutbounds');
+    return null;
+  }
   const rules = xrayCfg && xrayCfg.routing ? asArray(xrayCfg.routing.rules) : [];
-  const routingKeys = new Set(['type', 'ruleTag', 'inboundTag', 'outboundTag']);
+  const routingKeys = new Set(['type', 'ruleTag', 'inboundTag', 'outboundTag', 'webhook']);
   for (const rule of rules) {
     const tags = ruleInboundTags(rule);
-    if (!tags) continue;
+    if (!tags || !tags.length) continue;
     if (!tags.includes(tag)) continue;
     if (rule.balancerTag) {
       warnings.push('inbound ' + tag + ' 使用 balancerTag=' + rule.balancerTag + '，无法从 Stats 精确归因到单个 outbound');
@@ -609,8 +604,9 @@ function buildXrayModel(cfg) {
     return { warnings, configError: warnings[0], emailRecords, knownUsers: [], knownEmails: [], trackedOutbounds, attribution, xrayOutbounds, disabledStatsByUser: {}, showOutboundBreakdown: Boolean(cfg.track.forceShowOutboundNames) || trackedOutbounds.length > 1 };
   }
 
+  const internalTags = internalExcludedTags(xrayCfg);
   for (const out of asArray(xrayCfg.outbounds)) {
-    if (out && out.tag && out.tag !== 'api') xrayOutbounds.push(String(out.tag));
+    if (out && out.tag && !internalTags.has(String(out.tag))) xrayOutbounds.push(String(out.tag));
   }
 
   const inboundRoutes = {};
@@ -618,7 +614,7 @@ function buildXrayModel(cfg) {
     const inbound = asArray(xrayCfg.inbounds)[index];
     if (!inbound) continue;
     const tag = effectiveInboundTag(inbound, index);
-    if (tag === 'api') continue;
+    if (internalTags.has(tag)) continue;
     inboundRoutes[tag] = routeForInbound(tag, xrayCfg, warnings);
     const clients = inboundClientRecords(inbound);
     for (const client of clients) {
@@ -1214,6 +1210,7 @@ if (require.main === module) {
 module.exports = {
   buildXrayModel,
   discoverEffectiveOutbounds,
+  isBlockingOutbound,
   normalizeOutbounds,
   effectiveInboundTag,
   rebuildBucketAttribution,

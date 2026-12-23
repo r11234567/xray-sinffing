@@ -208,12 +208,12 @@ const argvMatch = /argv\[\]=([^;}]*)/.exec(text);
 const argv = (argvMatch ? argvMatch[1] : text).trim().split(/\s+/).filter(Boolean);
 for (let i = 0; i < argv.length; i += 1) {
   const token = argv[i];
-  const equals = /^-(?:config|c|confdir)=(.+)$/.exec(token);
+  const equals = /^--?(?:config|c|confdir)=(.+)$/.exec(token);
   if (equals) {
     process.stdout.write(equals[1]);
     process.exit(0);
   }
-  if (['-config', '-c', '-confdir'].includes(token) && argv[i + 1]) {
+  if (['-config', '--config', '-c', '--c', '-confdir', '--confdir'].includes(token) && argv[i + 1]) {
     process.stdout.write(argv[i + 1]);
     process.exit(0);
   }
@@ -243,6 +243,7 @@ install -m 0755 "$SCRIPT_DIR/bin/xray-sinffing.js" "$APP_DIR/bin/xray-sinffing.j
 install -m 0755 "$SCRIPT_DIR/bin/patch-xray-config.js" "$APP_DIR/bin/patch-xray-config.js"
 install -m 0644 "$SCRIPT_DIR/package.json" "$APP_DIR/package.json"
 install -m 0644 "$SCRIPT_DIR/README.md" "$APP_DIR/README.md"
+if [ -f "$SCRIPT_DIR/LICENSE" ]; then install -m 0644 "$SCRIPT_DIR/LICENSE" "$APP_DIR/LICENSE"; fi
 install -m 0644 "$SCRIPT_DIR/config/config.example.json" "$APP_DIR/config/config.example.json"
 
 if [ ! -f "$CONFIG_FILE" ]; then
@@ -348,7 +349,7 @@ grant_xray_config_access() {
   if [ -d "$XRAY_CONFIG_PATH" ]; then
     while IFS= read -r -d '' config_part; do
       grant_xray_path_access "$config_part" g+r
-    done < <(find -L "$XRAY_CONFIG_PATH" -maxdepth 1 -type f -name '*.json' -print0)
+    done < <(find -L "$XRAY_CONFIG_PATH" -maxdepth 1 -type f \( -name '*.json' -o -name '*.jsonc' -o -name '*.toml' -o -name '*.yaml' -o -name '*.yml' \) -print0)
   else
     grant_xray_path_access "$XRAY_CONFIG_PATH" g+r
   fi

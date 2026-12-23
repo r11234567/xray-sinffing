@@ -64,6 +64,11 @@ function stripJsonComments(input) {
       out += '\n';
       continue;
     }
+    if (c === '#') {
+      while (i < input.length && input[i] !== '\n') i += 1;
+      out += '\n';
+      continue;
+    }
     if (c === '/' && n === '*') {
       i += 2;
       while (i < input.length && !(input[i] === '*' && input[i + 1] === '/')) i += 1;
@@ -99,21 +104,104 @@ function asArray(v) {
   return [v];
 }
 
+function normalizeLevel(val, fallback = 0) {
+  if (val === undefined || val === null || val === '') return fallback;
+  const level = Number(val);
+  return Number.isInteger(level) && level >= 0 ? level : fallback;
+}
+
+function inboundUserEntries(inbound) {
+  const protocol = String(inbound && inbound.protocol || '').toLowerCase();
+  const settings = inbound && inbound.settings && typeof inbound.settings === 'object' && !Array.isArray(inbound.settings)
+    ? inbound.settings
+    : null;
+  if (!settings) return [];
+
+  if (protocol === 'wireguard') {
+    if (!Array.isArray(settings.peers)) return [];
+    return settings.peers.map((peer, index) => ({
+      email: peer && peer.email ? String(peer.email).trim() : '',
+      level: normalizeLevel(peer && peer.level, 0),
+      index,
+      source: 'peers'
+    }));
+  }
+
+  if (protocol === 'http' || protocol === 'socks' || protocol === 'mixed') {
+    const hasAccounts = Array.isArray(settings.accounts);
+    const list = hasAccounts
+      ? settings.accounts
+      : (Array.isArray(settings.users) ? settings.users : []);
+    const source = hasAccounts ? 'accounts' : 'users';
+    const defaultLevel = normalizeLevel(settings.userLevel, 0);
+    return list.map((entry, index) => {
+      const id = entry && (entry.email || entry.user);
+      return {
+        email: id ? String(id).trim() : '',
+        level: normalizeLevel(entry && entry.level, defaultLevel),
+        index,
+        source
+      };
+    });
+  }
+
+  if (protocol === 'shadowsocks') {
+    const hasClients = Array.isArray(settings.clients);
+    const hasUsers = Array.isArray(settings.users);
+    const list = hasClients ? settings.clients : (hasUsers ? settings.users : null);
+    const source = hasClients ? 'clients' : 'users';
+    if (list && list.length > 0) {
+      return list.map((entry, index) => ({
+        email: entry && entry.email ? String(entry.email).trim() : '',
+        level: normalizeLevel(entry && entry.level, 0),
+        index,
+        source
+      }));
+    }
+    const method = String(settings.method || '').toLowerCase();
+    const isSingleUser = !list || (list.length === 0 && method.startsWith('2022-'));
+    const hasSingleFields = Boolean((settings.email && String(settings.email).trim()) || settings.password || settings.method);
+    if (isSingleUser && hasSingleFields) {
+      return [{
+        email: settings.email ? String(settings.email).trim() : '',
+        level: normalizeLevel(settings.level, 0),
+        index: 0,
+        source: 'settings'
+      }];
+    }
+    return [];
+  }
+
+  const hasClients = Array.isArray(settings.clients);
+  const hasUsers = Array.isArray(settings.users);
+  const list = hasClients ? settings.clients : (hasUsers ? settings.users : []);
+  const source = hasClients ? 'clients' : 'users';
+  const defaultLevel = settings.default && settings.default.level !== undefined
+    ? normalizeLevel(settings.default.level, 0)
+    : 0;
+  return list.map((entry, index) => ({
+    email: entry && entry.email ? String(entry.email).trim() : '',
+    level: normalizeLevel(entry && entry.level, defaultLevel),
+    index,
+    source
+  }));
+}
+
 function inspectClients(cfg) {
+  const apiTag = cfg && cfg.api && cfg.api.tag ? String(cfg.api.tag) : 'api';
   const seen = new Map();
   const missing = [];
-  for (const inbound of asArray(cfg.inbounds)) {
-    const tag = inbound && inbound.tag ? inbound.tag : '(untagged-inbound)';
-    const clients = inbound && inbound.settings && Array.isArray(inbound.settings.clients) ? inbound.settings.clients : [];
-    for (let i = 0; i < clients.length; i += 1) {
-      const email = clients[i] && clients[i].email;
-      if (!email) {
-        missing.push(tag + '#' + i);
+  for (const inbound of asArray(cfg && cfg.inbounds)) {
+    if (!inbound) continue;
+    const tag = inbound.tag ? String(inbound.tag) : '(untagged-inbound)';
+    if (inbound.tag && (String(inbound.tag) === apiTag || String(inbound.tag) === 'api')) continue;
+    for (const entry of inboundUserEntries(inbound)) {
+      if (!entry.email) {
+        missing.push(tag + '#' + entry.index);
         continue;
       }
-      const key = String(email).trim();
-      if (!seen.has(key)) seen.set(key, []);
-      seen.get(key).push(tag);
+      if (!seen.has(entry.email)) seen.set(entry.email, []);
+      seen.get(entry.email).push(tag);
     }
   }
   const duplicates = [];
@@ -125,20 +213,51 @@ function inspectClients(cfg) {
 
 function clientLevels(cfg) {
   const levels = new Set([0]);
-  for (const inbound of asArray(cfg.inbounds)) {
-    const clients = inbound && inbound.settings && Array.isArray(inbound.settings.clients) ? inbound.settings.clients : [];
-    for (const client of clients) {
-      const level = Number(client && client.level !== undefined ? client.level : 0);
-      if (Number.isInteger(level) && level >= 0) levels.add(level);
+  for (const inbound of asArray(cfg && cfg.inbounds)) {
+    if (!inbound) continue;
+    for (const entry of inboundUserEntries(inbound)) {
+      levels.add(entry.level);
+    }
+    if (inbound.settings && inbound.settings.userLevel !== undefined) {
+      levels.add(normalizeLevel(inbound.settings.userLevel, 0));
+    }
+    if (inbound.settings && inbound.settings.default && inbound.settings.default.level !== undefined) {
+      levels.add(normalizeLevel(inbound.settings.default.level, 0));
     }
   }
   return Array.from(levels).sort((a, b) => a - b);
 }
 
+function hasClassicApiInbound(cfg, apiTag, apiServer) {
+  if (cfg && cfg.api && cfg.api.listen) return false;
+  const targetTag = String(apiTag || 'api');
+  const targetServer = String(apiServer || '');
+  const hasInbound = asArray(cfg && cfg.inbounds).some((inbound) => {
+    if (!inbound || String(inbound.tag || '') !== targetTag) return false;
+    const protocol = String(inbound.protocol || '').toLowerCase();
+    if (protocol !== 'tunnel' && protocol !== 'dokodemo-door') return false;
+    const listen = inbound.listen !== undefined && inbound.listen !== null && inbound.listen !== ''
+      ? String(inbound.listen)
+      : '127.0.0.1';
+    if (listen.startsWith('/') || listen.startsWith('@')) {
+      return listen === targetServer;
+    }
+    if (inbound.port === undefined || inbound.port === null) return false;
+    return listen + ':' + String(inbound.port) === targetServer;
+  });
+  if (!hasInbound) return false;
+  return asArray(cfg && cfg.routing && cfg.routing.rules).some((rule) => {
+    if (!rule || String(rule.outboundTag || '') !== targetTag) return false;
+    return asArray(rule.inboundTag).map(String).includes(targetTag);
+  });
+}
+
 function patchConfig(cfg, apiServer) {
   const api = ensureObject(cfg, 'api');
   api.tag = api.tag || 'api';
-  api.listen = apiServer;
+  if (!hasClassicApiInbound(cfg, api.tag, apiServer)) {
+    api.listen = apiServer;
+  }
   const services = new Set(asArray(api.services));
   services.add('StatsService');
   api.services = Array.from(services);
@@ -177,6 +296,9 @@ function main() {
   const cfgPath = path.resolve(args.config);
   const sourceStat = fs.statSync(cfgPath);
   const sourceIsDir = sourceStat.isDirectory();
+  if (!sourceIsDir && /\.(toml|ya?ml)$/i.test(cfgPath)) {
+    throw new Error('in-place patching only supports JSON/JSONC files; use -confdir or edit TOML/YAML manually and run install with --no-patch-xray');
+  }
   const cfg = patchConfig(sourceIsDir ? dumpConfig(cfgPath, args.xrayBin) : readJson(cfgPath), args.apiServer);
   const warnings = inspectClients(cfg);
   const fragmentPath = path.join(cfgPath, '99-xray-sinffing.json');
@@ -224,4 +346,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { clientLevels, inspectClients, patchConfig };
+module.exports = { clientLevels, hasClassicApiInbound, inboundUserEntries, inspectClients, patchConfig, stripJsonComments };
